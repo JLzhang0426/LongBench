@@ -110,3 +110,45 @@ Finally, run `python result.py` to export the evaluation results.
     pages = "3119--3137",
 }
 ```
+
+## Harbor parity: file-reading CLI-agent runner (`pred_agent.py`)
+
+This fork (branch `harbor-parity`, based on upstream commit `2e00731f`) adds a
+second prediction script used for the parity experiment of the
+[Harbor adapter for LongBench v2](https://github.com/harbor-framework/adapters/tree/main/src/longbench-v2).
+Nothing else in the repository is modified; `pred.py`, `result.py` and the
+prompts are the upstream originals.
+
+`pred.py` is the upstream *single-call* setting: the whole context is placed in
+one prompt and truncated in the middle if it exceeds the model window.
+`pred_agent.py` is the *file-reading agent* setting the Harbor adapter uses: for
+each question the context is written to `/app/context.txt` inside a fresh
+container, a Harbor-compatible CLI agent (Claude Code) is given
+`prompts/0shot_agent.txt` — the official `prompts/0shot.txt` with the inline
+`<text>` block replaced by a pointer to that file — and must write
+`The correct answer is (X)` to `/app/answer.txt`. The answer file is scored with
+the unmodified `extract_answer()` from `pred.py`, and the output JSONL has the
+same fields as `pred.py`, so `result.py` works unchanged.
+
+The agent is launched exactly as Harbor's `claude-code` agent launches it
+(`claude --verbose --output-format=stream-json --permission-mode=bypassPermissions --print`
+with the instruction on stdin, `ANTHROPIC_MODEL` set to the model, and
+`ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` forwarded from the host), inside an
+image built from `agent/Dockerfile` (the adapter's `python:3.12-slim` task base
+plus Claude Code installed the way Harbor installs it). The dataset is the
+pinned revision `2b48e494` of `THUDM/LongBench-v2`, the same one the adapter
+uses. `parity_ids.txt` lists the 50-question parity subset (18 short / 21
+medium / 11 long, evenly spaced in dataset order within each length bucket).
+
+```bash
+docker build --build-arg CLAUDE_CODE_VERSION=2.1.333 -t longbench-v2-claude-code:2.1.333 agent/
+export ANTHROPIC_API_KEY=...            # and ANTHROPIC_BASE_URL=... if using a gateway
+for i in 1 2 3; do
+  python pred_agent.py --model claude-haiku-5-5 --ids parity_ids.txt --tag run$i -n 4
+done
+python result.py                        # results/claude-haiku-5-5_agent-claude-code_run*.jsonl
+```
+
+Per-question agent logs (`claude-code.txt` stream-json, Claude Code session
+files, `instruction.md`, and the `app/answer.txt` the agent wrote) are kept under
+`agent_runs/<output-stem>/<_id>/` for regrading.
