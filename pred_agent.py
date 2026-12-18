@@ -11,14 +11,28 @@ that file) and must write "The correct answer is (X)" to /app/answer.txt. The
 answer file is scored with the unmodified extract_answer() from pred.py and the
 output JSONL has the same fields as pred.py, so result.py works unchanged.
 
-The agent is launched exactly as Harbor's `claude-code` agent launches it:
+The agent is launched exactly as Harbor's `claude-code` agent launches it for a
+task whose agent-phase network policy is restricted (the adapter's tasks set
+`[agent] network_mode = "allowlist"`, which makes Harbor disable Claude Code's
+provider-hosted web tools):
 
     printf "%s" "$INSTRUCTION" | claude --verbose --output-format=stream-json \
-        --permission-mode=bypassPermissions --print
+        --permission-mode=bypassPermissions --disallowedTools WebSearch,WebFetch --print
 
 inside a container built from agent/Dockerfile (python:3.12-slim + Claude Code),
 with ANTHROPIC_MODEL set to the requested model and ANTHROPIC_API_KEY /
-ANTHROPIC_BASE_URL forwarded from the host environment.
+ANTHROPIC_BASE_URL forwarded from the host environment. Like the Harbor side, the
+container can only reach the model endpoint: the inference host (from
+ANTHROPIC_BASE_URL, else api.anthropic.com) is pinned in /etc/hosts and DNS is
+disabled (`--dns 127.0.0.1`), so no other hostname resolves (pass --open-network
+to run with the default Docker network instead).
+
+Runs that end in an API/transport error before an answer file exists (Claude
+Code's final `result` event has is_error=true, or the CLI exits non-zero without
+a result event) are not written to the output JSONL, the same way pred.py skips
+empty outputs (`if output == '': continue`) and Harbor marks such trials
+reward_valid=false; rerunning the same command retries them. They are listed in
+<work_dir>/failures.jsonl.
 
 Usage (Docker required):
     docker build --build-arg CLAUDE_CODE_VERSION=2.1.333 -t longbench-v2-claude-code:2.1.333 agent/
@@ -106,15 +120,48 @@ def parse_stream(log_path):
                         for k in (
                             "subtype",
                             "is_error",
+                            "stop_reason",
                             "num_turns",
                             "duration_ms",
                             "total_cost_usd",
                             "usage",
                         )
                     }
+                    info["result"]["text"] = str(ev.get("result") or "")[:500]
     except FileNotFoundError:
         pass
     return info
+
+
+def inference_host():
+    """Hostname of the model endpoint the agent is allowed to reach."""
+    from urllib.parse import urlparse
+
+    base_url = os.environ.get("ANTHROPIC_BASE_URL")
+    return urlparse(base_url).hostname if base_url else "api.anthropic.com"
+
+
+def network_flags(args):
+    """docker run flags that pin the inference host and disable all other DNS.
+
+    Mirrors the effect of the Harbor adapter's `[agent] network_mode =
+    "allowlist"` (only the agent's inference endpoint is reachable): the host is
+    resolved once here and written to the container's /etc/hosts, and the
+    container's resolver is pointed at 127.0.0.1, where nothing listens, so every
+    other lookup fails immediately.
+    """
+    if args.open_network:
+        return []
+    import socket
+
+    host = inference_host()
+    ips = sorted({ai[4][0] for ai in socket.getaddrinfo(host, 443, socket.AF_INET)})
+    if not ips:
+        sys.exit(f"could not resolve inference host {host}")
+    flags = ["--dns", "127.0.0.1"]
+    for ip in ips:
+        flags += ["--add-host", f"{host}:{ip}"]
+    return flags
 
 
 def run_agent(item, args, template):
@@ -142,14 +189,19 @@ def run_agent(item, args, template):
         # Harbor's claude-code agent sets this so bypassPermissions is accepted as root.
         "-e", "IS_SANDBOX=1",
         "-e", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+        *args.network_flags,
         "-v", f"{app_dir.resolve()}:/app",
         # run_dir holds instruction.md and sessions/ (Claude Code config/session logs).
         "-v", f"{run_dir.resolve()}:/logs",
         "-w", "/app",
         args.image,
         "bash", "-c",
+        # Harbor adds --disallowedTools WebSearch,WebFetch whenever the task's
+        # agent-phase network policy is not "public" (the adapter's tasks use
+        # "allowlist"); keep the tool list identical on both sides.
         "cat /logs/instruction.md | claude --verbose "
-        "--output-format=stream-json --permission-mode=bypassPermissions --print",
+        "--output-format=stream-json --permission-mode=bypassPermissions "
+        "--disallowedTools WebSearch,WebFetch --print",
     ]
     started = time.time()
     timed_out = False
@@ -163,16 +215,32 @@ def run_agent(item, args, template):
             subprocess.run(["docker", "kill", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     elapsed = time.time() - started
 
+    stream = parse_stream(log_path)
     answer_path = app_dir / "answer.txt"
-    if answer_path.exists():
-        response = answer_path.read_text(encoding="utf-8", errors="replace")
-        status = "answered"
-    else:
+    if not answer_path.exists():
         response = ""
         status = "missing_answer_file"
+    elif not answer_path.is_file():
+        # A directory (or other non-regular file) at the answer path is an
+        # invalid submission, scored 0 like the adapter's verifier does.
+        response = ""
+        status = "invalid_answer_file"
+    else:
+        response = answer_path.read_text(encoding="utf-8", errors="replace")
+        status = "answered"
     pred = extract_answer(response) if response.strip() else None
     if pred is None and status == "answered":
         status = "unparseable_answer"
+
+    # API/transport failure before any answer: not a prediction. pred.py skips
+    # these (`if output == '': continue`) and Harbor grades them with
+    # reward_valid=false, so neither side counts them; the question is retried
+    # on the next invocation.
+    result_ev = stream.get("result")
+    api_error = not answer_path.exists() and not timed_out and (
+        (result_ev is not None and result_ev.get("is_error"))
+        or (result_ev is None and exit_code not in (0, None))
+    )
 
     record = {k: v for k, v in item.items() if k != "context"}
     record["context"] = str(item["context"])[:1000]
@@ -187,7 +255,8 @@ def run_agent(item, args, template):
         "timed_out": timed_out,
         "elapsed_sec": round(elapsed, 1),
         "run_dir": str(run_dir),
-        **parse_stream(log_path),
+        "api_error": bool(api_error),
+        **stream,
     }
     return record
 
@@ -207,6 +276,7 @@ def main():
     parser.add_argument("--cpus", type=float, default=1)
     parser.add_argument("--memory", type=str, default="2g")
     parser.add_argument("--limit", type=int, default=None, help="only run the first N selected questions (smoke test)")
+    parser.add_argument("--open-network", action="store_true", help="do not restrict the container to the inference host (Harbor default-public equivalent)")
     args = parser.parse_args()
 
     if not os.environ.get("ANTHROPIC_API_KEY"):
@@ -235,18 +305,34 @@ def main():
         data = data[: args.limit]
     print(f"{len(data)} questions to run ({len(has_data)} already in {out_file})", file=sys.stderr)
 
+    args.network_flags = network_flags(args)
+    if args.network_flags:
+        print(f"network: only {inference_host()} is reachable ({' '.join(args.network_flags)})", file=sys.stderr)
+    else:
+        print("network: open (default Docker network)", file=sys.stderr)
+
     template = TEMPLATE_PATH.read_text(encoding="utf-8")
     lock = threading.Lock()
     done = 0
+    failures_file = os.path.join(args.work_dir, "failures.jsonl")
     with open(out_file, "a", encoding="utf-8") as fout, ThreadPoolExecutor(max_workers=args.n_proc) as pool:
         futures = {pool.submit(run_agent, item, args, template): item["_id"] for item in data}
         for fut in as_completed(futures):
             record = fut.result()
             with lock:
-                fout.write(json.dumps(record, ensure_ascii=False) + "\n")
-                fout.flush()
                 done += 1
                 a = record["agent"]
+                if a["api_error"]:
+                    with open(failures_file, "a", encoding="utf-8") as ff:
+                        ff.write(json.dumps({"_id": record["_id"], "agent": a}, ensure_ascii=False) + "\n")
+                    print(
+                        f"[{done}/{len(data)}] {record['_id']} API ERROR, not recorded (rerun to retry): "
+                        f"exit={a['exit_code']} result={(a.get('result') or {}).get('text')!r}",
+                        file=sys.stderr,
+                    )
+                    continue
+                fout.write(json.dumps(record, ensure_ascii=False) + "\n")
+                fout.flush()
                 print(
                     f"[{done}/{len(data)}] {record['_id']} {record['length']:>6} pred={record['pred']} gold={record['answer']} "
                     f"judge={record['judge']} status={a['status']} turns={(a.get('result') or {}).get('num_turns')} "

@@ -130,15 +130,28 @@ container, a Harbor-compatible CLI agent (Claude Code) is given
 the unmodified `extract_answer()` from `pred.py`, and the output JSONL has the
 same fields as `pred.py`, so `result.py` works unchanged.
 
-The agent is launched exactly as Harbor's `claude-code` agent launches it
-(`claude --verbose --output-format=stream-json --permission-mode=bypassPermissions --print`
+The agent is launched exactly as Harbor's `claude-code` agent launches it for
+the adapter's tasks
+(`claude --verbose --output-format=stream-json --permission-mode=bypassPermissions --disallowedTools WebSearch,WebFetch --print`
 with the instruction on stdin, `ANTHROPIC_MODEL` set to the model, and
 `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` forwarded from the host), inside an
 image built from `agent/Dockerfile` (the adapter's `python:3.12-slim` task base
-plus Claude Code installed the way Harbor installs it). The dataset is the
-pinned revision `2b48e494` of `THUDM/LongBench-v2`, the same one the adapter
+plus Claude Code installed the way Harbor installs it). The adapter's tasks set
+`[agent] network_mode = "allowlist"`, under which Harbor allows only the agent's
+inference host and disables Claude Code's provider-hosted `WebSearch` /
+`WebFetch` tools; this runner does the same: the inference host (from
+`ANTHROPIC_BASE_URL`, else `api.anthropic.com`) is pinned in the container's
+`/etc/hosts` and DNS is disabled (`--dns 127.0.0.1`), so no other hostname
+resolves (`--open-network` restores the default Docker network). The dataset is
+the pinned revision `2b48e494` of `THUDM/LongBench-v2`, the same one the adapter
 uses. `parity_ids.txt` lists the 50-question parity subset (18 short / 21
 medium / 11 long, evenly spaced in dataset order within each length bucket).
+
+Runs that end in an API/transport error before an answer file exists are not
+written to the output JSONL (they are listed in `agent_runs/<stem>/failures.jsonl`
+and retried by rerunning the same command), the same way `pred.py` skips empty
+outputs and Harbor marks such trials `reward_valid = false`. Timeouts, refusals,
+missing or unparseable answers are recorded and scored 0, as on the Harbor side.
 
 ```bash
 docker build --build-arg CLAUDE_CODE_VERSION=2.1.333 -t longbench-v2-claude-code:2.1.333 agent/
